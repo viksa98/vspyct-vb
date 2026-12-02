@@ -66,34 +66,6 @@ Key `VSpyctGP` parameters:
 | `temperature`               | `'auto'`   | How sharp the prototype→GP transition is. `'auto'` sets it to `0.1 · tau`. |
 | `gp_training_iterations`    | `50`       | Optimisation steps for each leaf GP's hyperparameters.             |
 
-## Reproducing the experiments
-
-Run all scripts from the repository root. OpenML datasets are downloaded automatically and cached in `data/openml_cache/`.
-
-```bash
-# Main benchmark: OpenML CTR23 suite (35 regression datasets), 80/20 split, seed 42
-python experiments/benchmark_evaluation.py                   # all datasets
-python experiments/benchmark_evaluation.py --n_datasets 3    # quick smoke test
-#   options: --epochs, --kernel_type, --inference_method {vi,mcmc}, --seed, --output_dir
-
-# Faster VSPYCT vs. VSPYCT-GP comparison only (no external baselines)
-python experiments/run_full_benchmark.py
-
-# Paper analyses: τ sensitivity, calibration, extrapolation, kernel ablation
-python experiments/paper_analysis.py                         # -> experiments/figures/
-
-# Post-processing
-python experiments/generate_nrmse_table.py                   # results JSON -> NRMSE .xlsx (set RESULTS_FILE first)
-python experiments/generate_cd_diagram.py                    # Friedman + Bonferroni-Dunn CD diagram
-```
-
-The benchmark writes `benchmark_results_<timestamp>.json` and `benchmark_summary_<timestamp>.csv` to `experiments/results/`.
-
-**Baselines.** `benchmark_evaluation.py` also runs PCT/PCT-Ens and SPYCT/SPYCT-Ens, which need two packages installed separately:
-
-- [`spyct`](https://gitlab.com/TStepi/spyct). It is not on PyPI.
-- A CLUS Python wrapper that provides `clus.models.regression`. This is **not** the unrelated `clus` package on PyPI.
-
 ## Repository layout
 
 ```
