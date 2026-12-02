@@ -1,0 +1,94 @@
+{
+  "model_params": {
+    "minimum_examples_to_split": 25,
+    "epochs": 300,
+    "lr": 0.01,
+    "subspace_size": 0.5
+  },
+  "gp_params": {
+    "tau": "auto",
+    "tau_percentile": 95,
+    "kernel_type": "linear_rbf",
+    "gp_training_iterations": 50,
+    "temperature": "auto"
+  },
+  "methods": [
+    "pct",
+    "pct_ens",
+    "spyct",
+    "spyct_ens",
+    "vspyct",
+    "vspyct_gp"
+  ],
+  "results": [
+    {
+      "task_id": 361269,
+      "dataset_name": "health_insurance",
+      "n_samples": 22272,
+      "n_features": 18,
+      "n_folds": 2,
+      "pct": {
+        "mse_mean": 421.1633500554965,
+        "mse_std": 3.116364846073111,
+        "rmse_mean": 20.522124284607642,
+        "rmse_std": 0.07592695577841546,
+        "mae_mean": 13.902268159582277,
+        "mae_std": 0.056213108610738693,
+        "r2_mean": -0.20309012816749483,
+        "r2_std": 0.00914497298995487,
+        "train_time_mean": 1.4532204866409302,
+        "train_time_std": 0.05537855625152588,
+        "pred_time_mean": 1.531408429145813,
+        "pred_time_std": 0.04479539394378662
+      },
+      "pct_ens": {
+        "mse_mean": 254.93543654118264,
+        "mse_std": 2.373953117552091,
+        "rmse_mean": 15.966524664801291,
+        "rmse_std": 0.07434157299069444,
+        "mae_mean": 11.958255037715517,
+        "mae_std": 0.01617943606321859,
+        "r2_mean": 0.27175423651104574,
+        "r2_std": 0.0069283752842874136,
+        "train_time_mean": 3.485276937484741,
+        "train_time_std": 0.0635378360748291,
+        "pred_time_mean": 6.033565998077393,
+        "pred_time_std": 0.04951119422912598
+      },
+      "spyct": {
+        "mse_mean": 229.1012954711914,
+        "mse_std": 0.48996734619140625,
+        "rmse_mean": 15.136084079742432,
+        "rmse_std": 0.016185283660888672,
+        "mae_mean": 11.696169376373291,
+        "mae_std": 0.0865941047668457,
+        "r2_mean": 0.3455532935820903,
+        "r2_std": 0.0012675497977988615,
+        "train_time_mean": 0.30411744117736816,
+        "train_time_std": 0.13284564018249512,
+        "pred_time_mean": 0.050371646881103516,
+        "pred_time_std": 0.002198457717895508
+      },
+      "spyct_ens": {
+        "mse_mean": 222.02696228027344,
+        "mse_std": 1.0009613037109375,
+        "rmse_mean": 14.90053129196167,
+        "rmse_std": 0.03358793258666992,
+        "mae_mean": 11.803421020507812,
+        "mae_std": 0.0896759033203125,
+        "r2_mean": 0.365760849980048,
+        "r2_std": 0.0029873519414479466,
+        "train_time_mean": 2.650791883468628,
+        "train_time_std": 0.46458911895751953,
+        "pred_time_mean": 0.6615170240402222,
+        "pred_time_std": 0.030781865119934082
+      },
+      "vspyct": {
+        "failed": true
+      },
+      "vspyct_gp": {
+        "failed": true
+      }
+    }
+  ]
+}

@@ -12,17 +12,29 @@ from gpytorch.distributions import MultivariateNormal
 from gpytorch.mlls import ExactMarginalLogLikelihood
 
 
-def load_and_prediction(model, guide, x_test, num_samples = 1, device = 'cpu'):
-    pyro.clear_param_store()
-    predictive = Predictive(model = model.to(device),
-                            guide=guide,
-                            num_samples=num_samples,
-                            return_sites=("linear.weight", "linear.bias"))
-    data = predictive(x_test.clone().detach())#, None,x.shape[0])
-    return data
+def load_and_prediction(model, guide, x_test, num_samples=1, device='cpu', posterior_samples=None):
+    if posterior_samples is not None:
+        # MCMC mode: randomly select from posterior samples
+        total = posterior_samples['linear.weight'].shape[0]
+        indices = torch.randint(0, total, (num_samples,))
+        data = {
+            'linear.weight': posterior_samples['linear.weight'][indices],
+            'linear.bias': posterior_samples['linear.bias'][indices]
+        }
+        return data
+    else:
+        # VI mode: use Predictive with guide
+        pyro.clear_param_store()
+        predictive = Predictive(model=model.to(device),
+                                guide=guide,
+                                num_samples=num_samples,
+                                return_sites=("linear.weight", "linear.bias"))
+        data = predictive(x_test.clone().detach())
+        return data
 
 
-def batch_load_and_prediction(model, guide, x_test, num_samples=1, device='cpu', clear_store=True):
+def batch_load_and_prediction(model, guide, x_test, num_samples=1, device='cpu',
+                              clear_store=True, posterior_samples=None):
     """
     Batch-optimized version of load_and_prediction.
 
@@ -33,18 +45,30 @@ def batch_load_and_prediction(model, guide, x_test, num_samples=1, device='cpu',
         num_samples: Number of MC samples
         device: Device to use
         clear_store: Whether to clear param store (set False when called in loop)
+        posterior_samples: If provided (MCMC mode), randomly select from these instead of using guide
 
     Returns:
         Dictionary with 'linear.weight' and 'linear.bias' samples
     """
-    if clear_store:
-        pyro.clear_param_store()
-    predictive = Predictive(model=model.to(device),
-                            guide=guide,
-                            num_samples=num_samples,
-                            return_sites=("linear.weight", "linear.bias"))
-    data = predictive(x_test.clone().detach())
-    return data
+    if posterior_samples is not None:
+        # MCMC mode: randomly select from posterior samples
+        total = posterior_samples['linear.weight'].shape[0]
+        indices = torch.randint(0, total, (num_samples,))
+        data = {
+            'linear.weight': posterior_samples['linear.weight'][indices],
+            'linear.bias': posterior_samples['linear.bias'][indices]
+        }
+        return data
+    else:
+        # VI mode: use Predictive with guide
+        if clear_store:
+            pyro.clear_param_store()
+        predictive = Predictive(model=model.to(device),
+                                guide=guide,
+                                num_samples=num_samples,
+                                return_sites=("linear.weight", "linear.bias"))
+        data = predictive(x_test.clone().detach())
+        return data
 
 
 class LeafGP(ExactGP):
@@ -112,9 +136,10 @@ class VNode:
     def __init__(self, descriptive_values, depth=0, num_instances=0, root=False):
         self.left = None
         self.right = None
-        self.prototype = None   
+        self.prototype = None
         self.split_model = None
         self.guide = None
+        self.posterior_samples = None  # MCMC posterior samples (alternative to guide)
         self.order = None
         self.depth = depth
         self.is_root = root
@@ -122,6 +147,7 @@ class VNode:
         self.losses = None
         self.num_instances = num_instances
         self.descriptive_values = descriptive_values
+        self.selected_attributes = None  # Feature mask for subspace splitting
 
     def is_leaf(self): return self.left is None and self.right is None
 
@@ -129,8 +155,10 @@ class VNode:
         if self.is_leaf():
             return self.prototype
         else:
-            data = load_and_prediction(self.split_model, self.guide, x)
-            splits = (data['linear.weight'] @ x + data['linear.bias']).sigmoid()
+            x_split = x[self.selected_attributes] if self.selected_attributes is not None else x
+            data = load_and_prediction(self.split_model, self.guide, x_split,
+                                       posterior_samples=self.posterior_samples)
+            splits = (data['linear.weight'] @ x_split + data['linear.bias']).sigmoid()
             splits = splits.reshape(-1)
             if splits.shape[0]>1:
                 return torch.stack([self.left.predict(x) if split<=0.5 else self.right.predict(x) for split in splits])
@@ -158,6 +186,7 @@ class VNodeGP:
         self.prototype = None  # Constant prediction (used for in-support)
         self.split_model = None
         self.guide = None
+        self.posterior_samples = None  # MCMC posterior samples (alternative to guide)
         self.order = None
         self.depth = depth
         self.is_root = root
@@ -165,6 +194,7 @@ class VNodeGP:
         self.losses = None
         self.num_instances = num_instances
         self.descriptive_values = descriptive_values
+        self.selected_attributes = None  # Feature mask for subspace splitting
         self.device = device
 
         # GP-specific attributes
@@ -270,7 +300,8 @@ class VNodeGP:
         optimizer = torch.optim.Adam(self.gp_model.parameters(), lr=0.1)
         mll = ExactMarginalLogLikelihood(self.gp_likelihood, self.gp_model)
 
-        for _ in range(training_iterations):
+        effective_iters = min(training_iterations, max(30, 3 * len(X)))
+        for _ in range(effective_iters):
             optimizer.zero_grad()
             output = self.gp_model(X)
             loss = -mll(output, y_train)
@@ -360,8 +391,10 @@ class VNodeGP:
         if self.is_leaf():
             return self.prototype
         else:
-            data = load_and_prediction(self.split_model, self.guide, x)
-            splits = (data['linear.weight'] @ x + data['linear.bias']).sigmoid()
+            x_split = x[self.selected_attributes] if self.selected_attributes is not None else x
+            data = load_and_prediction(self.split_model, self.guide, x_split,
+                                       posterior_samples=self.posterior_samples)
+            splits = (data['linear.weight'] @ x_split + data['linear.bias']).sigmoid()
             splits = splits.reshape(-1)
             if splits.shape[0] > 1:
                 return torch.stack([self.left.predict(x) if split <= 0.5 else self.right.predict(x) for split in splits])
@@ -413,8 +446,10 @@ class VNodeGP:
         if self.is_leaf():
             return self
 
-        data = load_and_prediction(self.split_model, self.guide, x, num_samples=1)
-        split = (data['linear.weight'] @ x + data['linear.bias']).sigmoid().item()
+        x_split = x[self.selected_attributes] if self.selected_attributes is not None else x
+        data = load_and_prediction(self.split_model, self.guide, x_split, num_samples=1,
+                                   posterior_samples=self.posterior_samples)
+        split = (data['linear.weight'] @ x_split + data['linear.bias']).sigmoid().item()
 
         if split <= 0.5:
             return self.left._route_to_leaf(x)

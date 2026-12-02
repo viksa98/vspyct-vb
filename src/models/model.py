@@ -1,6 +1,6 @@
 import torch
 from src.models.node import Node, VNode, VNodeGP, load_and_prediction, batch_load_and_prediction
-from src.models.split import learn_split, learn_split_vb
+from src.models.split import learn_split, learn_split_vb, learn_split_mcmc
 import numpy as np
 import pyro
 from pyro.infer import Predictive
@@ -63,7 +63,8 @@ class Spyct:
                 var_right = multi_target_impurity(clustering_data[rows_right])
                 rows_left = rows[split <= torch.tensor(0., device=self.device)]
                 var_left = multi_target_impurity(clustering_data[rows_left])
-                if var_left < total_variance or var_right < total_variance:
+
+                if (var_left < total_variance or var_right < total_variance):
                     node.split_model = split_model
                     node.left = Node(depth=node.depth+1)
                     node.right = Node(depth=node.depth+1)
@@ -102,7 +103,8 @@ class Spyct:
 
 class VSpyct:
     def __init__(self, max_depth=np.inf, subspace_size=1, minimum_examples_to_split=2,
-                 device='cpu', epochs=500, bs=None, lr=0.001):
+                 device='cpu', epochs=500, bs=None, lr=0.001, inference_method='vi',
+                 mcmc_num_samples=100, mcmc_warmup_steps=50):
         self.root_node = None
         self.num_nodes = 0
         self.minimum_examples_to_split = minimum_examples_to_split
@@ -113,6 +115,9 @@ class VSpyct:
         self.max_depth = max_depth
         self.subspace_size = subspace_size
         self.scaler = MinMaxScaler(feature_range=(0, 100))
+        self.inference_method = inference_method  # 'vi' or 'mcmc'
+        self.mcmc_num_samples = mcmc_num_samples
+        self.mcmc_warmup_steps = mcmc_warmup_steps
 
     def fit(self, descriptive_data, target_data, clustering_data=None, rows=None):
         target_data = torch.Tensor(self.scaler.fit_transform(target_data))
@@ -133,23 +138,38 @@ class VSpyct:
             node.num_instances = rows.shape[0]
             order += 1
             if total_variance > 0 and node.depth < self.max_depth and rows.size(0) >= self.minimum_examples_to_split:
-                split_model, guide, losses = learn_split_vb(
-                    rows, descriptive_data[rows], clustering_data[rows],
-                    device=self.device, epochs=self.epochs, bs=self.bs, lr=self.lr, subspace_size=self.subspace_size)
-                
-                predictive = Predictive(model = split_model.linear.to(self.device),
-                            guide=guide,
-                            num_samples=100,
-                            return_sites=("linear.weight", "linear.bias"))
-                sdata = predictive(descriptive_data[rows].clone().detach())
-                sdata_lin = torch.mean(sdata['linear.weight'], dim=0).reshape(-1, 1).T.T
-                sdata_b = torch.mean(sdata['linear.bias'], dim=0).reshape(-1, 1).T
-                ssplit = (descriptive_data[rows] @ sdata_lin + sdata_b).sigmoid()
+                if self.inference_method == 'mcmc':
+                    split_model, posterior_samples, selected_attributes = learn_split_mcmc(
+                        rows, descriptive_data[rows], clustering_data[rows],
+                        device=self.device, subspace_size=self.subspace_size,
+                        num_samples=self.mcmc_num_samples, warmup_steps=self.mcmc_warmup_steps)
+                    guide = None
+                    losses = None
+                else:
+                    split_model, guide, losses, selected_attributes = learn_split_vb(
+                        rows, descriptive_data[rows], clustering_data[rows],
+                        device=self.device, epochs=self.epochs, bs=self.bs, lr=self.lr, subspace_size=self.subspace_size)
+                    posterior_samples = None
+
+                descriptive_subset = descriptive_data[rows][:, selected_attributes]
+
+                if posterior_samples is not None:
+                    # MCMC: use posterior mean directly
+                    sdata_lin = torch.mean(posterior_samples['linear.weight'], dim=0).reshape(-1, 1).T.T
+                    sdata_b = torch.mean(posterior_samples['linear.bias'], dim=0).reshape(-1, 1).T
+                else:
+                    # VI: sample from guide
+                    predictive = Predictive(model=split_model.linear.to(self.device),
+                                guide=guide,
+                                num_samples=100,
+                                return_sites=("linear.weight", "linear.bias"))
+                    sdata = predictive(descriptive_subset.clone().detach())
+                    sdata_lin = torch.mean(sdata['linear.weight'], dim=0).reshape(-1, 1).T.T
+                    sdata_b = torch.mean(sdata['linear.bias'], dim=0).reshape(-1, 1).T
+
+                ssplit = (descriptive_subset @ sdata_lin + sdata_b).sigmoid()
                 split = ssplit.reshape(-1)
 
-                # split_model = split_model.linear
-                # split = split_model(descriptive_data[rows]).squeeze()
-                
                 rows_right = rows[split > torch.tensor(0.5, device=self.device)]
                 var_right = multi_target_impurity(clustering_data[rows_right])
                 rows_left = rows[split <= torch.tensor(0.5, device=self.device)]
@@ -158,10 +178,13 @@ class VSpyct:
                 print('Rows left: ', rows_left.shape, 'Var left', var_left)
                 print('Rows right: ', rows_right.shape, 'Var right', var_right)
 
-                if (var_left < total_variance or var_right < total_variance) and (self.minimum_examples_to_split < rows_right.shape[0] and self.minimum_examples_to_split < rows_left.shape[0]):
+                if (var_left < total_variance or var_right < total_variance) and \
+                   (self.minimum_examples_to_split < len(rows_right) and self.minimum_examples_to_split < len(rows_left)):
                     node.split_model = split_model.linear
                     node.guide = guide
+                    node.posterior_samples = posterior_samples
                     node.losses = losses
+                    node.selected_attributes = selected_attributes
                     node.left = VNode(descriptive_values=descriptive_data[rows_left], depth=node.depth+1)
                     node.right = VNode(descriptive_values=descriptive_data[rows_right], depth=node.depth+1)
                     splitting_queue.append((node.left, rows_left, var_left, ))
@@ -270,13 +293,17 @@ class VSpyct:
             if node.is_leaf():
                 leaf_assignments[node] = indices
             else:
-                # Get samples for this node
+                # Get samples for this node (apply feature subspace selection)
                 X_node = descriptive_data[indices]
+                if node.selected_attributes is not None:
+                    X_node = X_node[:, node.selected_attributes]
 
                 # Sample split parameters once for this node
+                # clear_store=True needed because different nodes may have different feature subspaces
                 data = batch_load_and_prediction(
                     node.split_model, node.guide, X_node,
-                    num_samples=1, clear_store=False
+                    num_samples=1, clear_store=True,
+                    posterior_samples=node.posterior_samples
                 )
 
                 # Compute splits for all samples
@@ -302,7 +329,7 @@ class VSpyct:
                     queue.append((node.right, right_indices))
 
         return leaf_assignments
-    
+
     @classmethod
     def create_edge_list(cls, root):
         edges = []
@@ -348,13 +375,18 @@ class VSpyct:
         weights = []
         vars = []
         for node in non_leaves:
-            predictive = Predictive(model=node.split_model.to(self.device),
-                                    guide=node.guide,
-                                    num_samples=num_samples,
-                                    return_sites=(["linear.weight"]))
-            data = predictive(node.descriptive_values)['linear.weight']
-            weights.append(data.mean(axis=0).numpy())
-            vars.append(data.var(axis=0).numpy())
+            if node.posterior_samples is not None:
+                # MCMC mode: use posterior samples directly
+                w_data = node.posterior_samples['linear.weight']
+            else:
+                # VI mode: sample from guide
+                predictive = Predictive(model=node.split_model.to(self.device),
+                                        guide=node.guide,
+                                        num_samples=num_samples,
+                                        return_sites=(["linear.weight"]))
+                w_data = predictive(node.descriptive_values)['linear.weight']
+            weights.append(w_data.mean(axis=0).numpy())
+            vars.append(w_data.var(axis=0).numpy())
         weights = np.abs(np.array(weights))
         weights = weights.reshape(weights.shape[0], -1)
         vars = np.abs(np.array(vars))
@@ -399,7 +431,8 @@ class VSpyctGP:
     def __init__(self, max_depth=np.inf, subspace_size=1, minimum_examples_to_split=2,
                  device='cpu', epochs=500, bs=None, lr=0.001, tau='auto', epsilon_sq=1e-4,
                  kernel_type='linear', gp_training_iterations=50, tau_percentile=99,
-                 temperature=0.5):
+                 temperature='auto', inference_method='vi',
+                 mcmc_num_samples=100, mcmc_warmup_steps=50):
         self.root_node = None
         self.num_nodes = 0
         self.minimum_examples_to_split = minimum_examples_to_split
@@ -410,6 +443,9 @@ class VSpyctGP:
         self.max_depth = max_depth
         self.subspace_size = subspace_size
         self.scaler = MinMaxScaler(feature_range=(0, 100))
+        self.inference_method = inference_method  # 'vi' or 'mcmc'
+        self.mcmc_num_samples = mcmc_num_samples
+        self.mcmc_warmup_steps = mcmc_warmup_steps
 
         # VSPYCT-GP specific parameters
         self.tau = tau  # Can be 'auto' or a float value
@@ -418,6 +454,9 @@ class VSpyctGP:
         self.kernel_type = kernel_type
         self.gp_training_iterations = gp_training_iterations
         self.temperature = temperature  # Controls sharpness of soft gating transition
+        self.auto_temperature = (temperature == 'auto')  # Auto-calibrate temperature from tau
+        if self.auto_temperature:
+            self.temperature = 0.5  # Temporary default, will be overwritten after tau calibration
         self._calibrated_tau = None  # Set during fit if tau='auto'
 
         # Store data for leaf assignment
@@ -469,21 +508,39 @@ class VSpyctGP:
             order += 1
 
             if total_variance > 0 and node.depth < self.max_depth and rows.size(0) >= self.minimum_examples_to_split:
-                # Learn variational split
-                split_model, guide, losses = learn_split_vb(
-                    rows, descriptive_data[rows], clustering_data[rows],
-                    device=self.device, epochs=self.epochs, bs=self.bs,
-                    lr=self.lr, subspace_size=self.subspace_size)
+                # Learn split using VI or MCMC
+                if self.inference_method == 'mcmc':
+                    split_model, posterior_samples, selected_attributes = learn_split_mcmc(
+                        rows, descriptive_data[rows], clustering_data[rows],
+                        device=self.device, subspace_size=self.subspace_size,
+                        num_samples=self.mcmc_num_samples, warmup_steps=self.mcmc_warmup_steps)
+                    guide = None
+                    losses = None
+                else:
+                    split_model, guide, losses, selected_attributes = learn_split_vb(
+                        rows, descriptive_data[rows], clustering_data[rows],
+                        device=self.device, epochs=self.epochs, bs=self.bs,
+                        lr=self.lr, subspace_size=self.subspace_size)
+                    posterior_samples = None
 
                 # Compute split using posterior mean
-                predictive = Predictive(model=split_model.linear.to(self.device),
-                            guide=guide,
-                            num_samples=100,
-                            return_sites=("linear.weight", "linear.bias"))
-                sdata = predictive(descriptive_data[rows].clone().detach())
-                sdata_lin = torch.mean(sdata['linear.weight'], dim=0).reshape(-1, 1).T.T
-                sdata_b = torch.mean(sdata['linear.bias'], dim=0).reshape(-1, 1).T
-                ssplit = (descriptive_data[rows] @ sdata_lin + sdata_b).sigmoid()
+                descriptive_subset = descriptive_data[rows][:, selected_attributes]
+
+                if posterior_samples is not None:
+                    # MCMC: use posterior mean directly
+                    sdata_lin = torch.mean(posterior_samples['linear.weight'], dim=0).reshape(-1, 1).T.T
+                    sdata_b = torch.mean(posterior_samples['linear.bias'], dim=0).reshape(-1, 1).T
+                else:
+                    # VI: sample from guide
+                    predictive = Predictive(model=split_model.linear.to(self.device),
+                                guide=guide,
+                                num_samples=100,
+                                return_sites=("linear.weight", "linear.bias"))
+                    sdata = predictive(descriptive_subset.clone().detach())
+                    sdata_lin = torch.mean(sdata['linear.weight'], dim=0).reshape(-1, 1).T.T
+                    sdata_b = torch.mean(sdata['linear.bias'], dim=0).reshape(-1, 1).T
+
+                ssplit = (descriptive_subset @ sdata_lin + sdata_b).sigmoid()
                 split = ssplit.reshape(-1)
 
                 rows_right = rows[split > torch.tensor(0.5, device=self.device)]
@@ -495,12 +552,13 @@ class VSpyctGP:
                 print('Rows right: ', rows_right.shape, 'Var right', var_right)
 
                 if (var_left < total_variance or var_right < total_variance) and \
-                   (self.minimum_examples_to_split < rows_right.shape[0] and
-                    self.minimum_examples_to_split < rows_left.shape[0]):
-                    # Store split model and guide
+                   (self.minimum_examples_to_split < len(rows_right) and self.minimum_examples_to_split < len(rows_left)):
+                    # Store split model and guide/posterior_samples
                     node.split_model = split_model.linear
                     node.guide = guide
+                    node.posterior_samples = posterior_samples
                     node.losses = losses
+                    node.selected_attributes = selected_attributes
 
                     # Create child nodes
                     node.left = VNodeGP(descriptive_values=descriptive_data[rows_left],
@@ -550,6 +608,11 @@ class VSpyctGP:
         else:
             # Fallback to default
             self._calibrated_tau = 2.0
+
+        # Auto-calibrate temperature proportional to tau
+        if self.auto_temperature:
+            self.temperature = 0.1 * self._calibrated_tau
+            print(f'  Auto-calibrated temperature = {self.temperature:.3f}')
 
     def _setup_leaf_node(self, node, rows, descriptive_data, target_data):
         """Set up a leaf node with prototype and GP model."""
@@ -696,13 +759,17 @@ class VSpyctGP:
             if node.is_leaf():
                 leaf_assignments[node] = indices
             else:
-                # Get samples for this node
+                # Get samples for this node (apply feature subspace selection)
                 X_node = descriptive_data[indices]
+                if node.selected_attributes is not None:
+                    X_node = X_node[:, node.selected_attributes]
 
                 # Sample split parameters once for this node
+                # clear_store=True needed because different nodes may have different feature subspaces
                 data = batch_load_and_prediction(
                     node.split_model, node.guide, X_node,
-                    num_samples=1, clear_store=False
+                    num_samples=1, clear_store=True,
+                    posterior_samples=node.posterior_samples
                 )
 
                 # Compute splits for all samples
@@ -797,9 +864,13 @@ class VSpyctGP:
         if node.is_leaf():
             return node
 
+        # Apply feature subspace selection
+        x_split = x[node.selected_attributes] if node.selected_attributes is not None else x
+
         # Sample split parameters and compute split
-        data = load_and_prediction(node.split_model, node.guide, x, num_samples=1)
-        split = (data['linear.weight'] @ x + data['linear.bias']).sigmoid().item()
+        data = load_and_prediction(node.split_model, node.guide, x_split, num_samples=1,
+                                   posterior_samples=node.posterior_samples)
+        split = (data['linear.weight'] @ x_split + data['linear.bias']).sigmoid().item()
 
         if split <= 0.5:
             return self._route_to_leaf(node.left, x)
@@ -906,13 +977,18 @@ class VSpyctGP:
         weights = []
         vars = []
         for node in non_leaves:
-            predictive = Predictive(model=node.split_model.to(self.device),
-                                    guide=node.guide,
-                                    num_samples=num_samples,
-                                    return_sites=(["linear.weight"]))
-            data = predictive(node.descriptive_values)['linear.weight']
-            weights.append(data.mean(axis=0).numpy())
-            vars.append(data.var(axis=0).numpy())
+            if node.posterior_samples is not None:
+                # MCMC mode: use posterior samples directly
+                w_data = node.posterior_samples['linear.weight']
+            else:
+                # VI mode: sample from guide
+                predictive = Predictive(model=node.split_model.to(self.device),
+                                        guide=node.guide,
+                                        num_samples=num_samples,
+                                        return_sites=(["linear.weight"]))
+                w_data = predictive(node.descriptive_values)['linear.weight']
+            weights.append(w_data.mean(axis=0).numpy())
+            vars.append(w_data.var(axis=0).numpy())
 
         weights = np.abs(np.array(weights))
         weights = weights.reshape(weights.shape[0], -1)

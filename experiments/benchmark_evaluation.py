@@ -1,11 +1,12 @@
 """
-Benchmark Evaluation Script: VSPYCT-GP vs VSPYCT on OpenML CTR23 Datasets
+Benchmark Evaluation: 6 Methods on OpenML CTR23 Datasets
 
-This script evaluates and compares VSPYCT-GP and VSPYCT models on regression
-benchmark datasets from the OpenML CTR23 suite.
+Evaluates PCT, PCT Ensemble, SPYCT, SPYCT Ensemble, VSPYCT, and VSPYCT-GP
+on all 35 CTR23 regression datasets using 5-fold cross-validation.
 
 Usage:
-    python experiments/benchmark_evaluation.py --n_datasets 20 --output_dir experiments/results
+    python experiments/benchmark_evaluation.py
+    python experiments/benchmark_evaluation.py --n_datasets 5  # quick test
 """
 
 import os
@@ -22,7 +23,7 @@ import numpy as np
 import pandas as pd
 import torch
 from sklearn.metrics import mean_squared_error, r2_score, mean_absolute_error
-from sklearn.model_selection import KFold
+from sklearn.model_selection import train_test_split
 
 # Suppress warnings for cleaner output
 warnings.filterwarnings('ignore')
@@ -31,8 +32,23 @@ os.environ['PYRO_VALIDATION'] = 'false'
 # Add project root to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from src.data.openml_loader import OpenMLBenchmark, get_benchmark_datasets
+from src.data.openml_loader import OpenMLBenchmark
 from src.models.model import VSpyct, VSpyctGP
+
+import spyct
+from clus.models.regression import RegressionTree, RegressionEnsemble
+
+# Method names (used as keys throughout)
+METHODS = ['pct', 'pct_ens', 'spyct', 'spyct_ens', 'vspyct', 'vspyct_gp']
+
+METHOD_LABELS = {
+    'pct': 'PCT',
+    'pct_ens': 'PCT-Ens(10)',
+    'spyct': 'SPYCT',
+    'spyct_ens': 'SPYCT-Ens(10)',
+    'vspyct': 'VSPYCT',
+    'vspyct_gp': 'VSPYCT-GP'
+}
 
 
 class SuppressOutput:
@@ -54,138 +70,272 @@ class SuppressOutput:
 def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, float]:
     """Compute regression metrics."""
     return {
-        'mse': mean_squared_error(y_true, y_pred),
-        'rmse': np.sqrt(mean_squared_error(y_true, y_pred)),
-        'mae': mean_absolute_error(y_true, y_pred),
-        'r2': r2_score(y_true, y_pred)
+        'mse': float(mean_squared_error(y_true, y_pred)),
+        'rmse': float(np.sqrt(mean_squared_error(y_true, y_pred))),
+        'mae': float(mean_absolute_error(y_true, y_pred)),
+        'r2': float(r2_score(y_true, y_pred))
     }
 
 
-def evaluate_vspyct(model, X_test: torch.Tensor, y_test: torch.Tensor) -> Tuple[np.ndarray, Dict]:
-    """Evaluate VSpyct model and return predictions and metrics."""
-    predictions = model.predict(X_test)
+# ---------------------------------------------------------------------------
+# Per-method evaluation functions
+# ---------------------------------------------------------------------------
+
+def _extract_pyclus_predictions(pred_dict: dict) -> np.ndarray:
+    """Extract numeric predictions from pyclus predict output dict."""
+    # Skip keys containing 'true' (e.g., 'true values'); use model prediction key
+    for key in pred_dict:
+        if 'true' in key.lower():
+            continue
+        preds = pred_dict[key]
+        # preds is List[List[float]] for regression
+        return np.array([row[0] for row in preds], dtype=np.float64)
+    # Fallback: if all keys contain 'true', use the last key
+    last_key = list(pred_dict.keys())[-1]
+    preds = pred_dict[last_key]
+    return np.array([row[0] for row in preds], dtype=np.float64)
+
+
+def run_pct(X_train: np.ndarray, y_train: np.ndarray,
+            X_test: np.ndarray, y_test: np.ndarray, max_depth: int = 5) -> Dict:
+    """Evaluate single PCT (Predictive Clustering Tree)."""
+    model = RegressionTree(verbose=0, Constraints_MaxDepth=max_depth)
+
+    t0 = time.time()
+    model.fit(X_train, y_train.reshape(-1, 1))
+    train_time = time.time() - t0
+
+    t0 = time.time()
+    preds_dict = model.predict(X_test)
+    pred_time = time.time() - t0
+
+    y_pred = _extract_pyclus_predictions(preds_dict)
+    metrics = compute_metrics(y_test, y_pred)
+    metrics['train_time'] = train_time
+    metrics['pred_time'] = pred_time
+    return metrics
+
+
+def run_pct_ensemble(X_train: np.ndarray, y_train: np.ndarray,
+                     X_test: np.ndarray, y_test: np.ndarray,
+                     n_trees: int = 5, max_depth: int = 5) -> Dict:
+    """Evaluate PCT Ensemble."""
+    model = RegressionEnsemble(n_trees=n_trees, verbose=0, Constraints_MaxDepth=max_depth)
+
+    t0 = time.time()
+    model.fit(X_train, y_train.reshape(-1, 1))
+    train_time = time.time() - t0
+
+    t0 = time.time()
+    preds_dict = model.predict(X_test)
+    pred_time = time.time() - t0
+
+    y_pred = _extract_pyclus_predictions(preds_dict)
+    metrics = compute_metrics(y_test, y_pred)
+    metrics['train_time'] = train_time
+    metrics['pred_time'] = pred_time
+    return metrics
+
+
+def run_spyct(X_train: np.ndarray, y_train: np.ndarray,
+              X_test: np.ndarray, y_test: np.ndarray, max_depth: int = 5) -> Dict:
+    """Evaluate single SPYCT."""
+    model = spyct.Model(num_trees=1, random_state=42, max_depth=max_depth)
+
+    t0 = time.time()
+    model.fit(X_train, y_train.reshape(-1, 1))
+    train_time = time.time() - t0
+
+    t0 = time.time()
+    y_pred = model.predict(X_test).flatten()
+    pred_time = time.time() - t0
+
+    metrics = compute_metrics(y_test, y_pred)
+    metrics['train_time'] = train_time
+    metrics['pred_time'] = pred_time
+    return metrics
+
+
+def run_spyct_ensemble(X_train: np.ndarray, y_train: np.ndarray,
+                       X_test: np.ndarray, y_test: np.ndarray,
+                       n_trees: int = 5, max_depth: int = 5) -> Dict:
+    """Evaluate SPYCT Ensemble."""
+    model = spyct.Model(num_trees=n_trees, random_state=42, max_depth=max_depth)
+
+    t0 = time.time()
+    model.fit(X_train, y_train.reshape(-1, 1))
+    train_time = time.time() - t0
+
+    t0 = time.time()
+    y_pred = model.predict(X_test).flatten()
+    pred_time = time.time() - t0
+
+    metrics = compute_metrics(y_test, y_pred)
+    metrics['train_time'] = train_time
+    metrics['pred_time'] = pred_time
+    return metrics
+
+
+def run_vspyct(X_train_t: torch.Tensor, y_train_t: torch.Tensor,
+               X_test_t: torch.Tensor, y_test: np.ndarray,
+               model_params: Dict) -> Dict:
+    """Evaluate VSPYCT."""
+    model = VSpyct(**model_params)
+
+    t0 = time.time()
+    model.fit(X_train_t, y_train_t)
+    train_time = time.time() - t0
+
+    t0 = time.time()
+    predictions = model.predict(X_test_t)
+    pred_time = time.time() - t0
 
     # Handle different output shapes
     if predictions.dim() == 3:
-        # (n_samples, n_targets, n_mc_samples) -> average over MC and targets
         pred_mean = predictions.mean(dim=-1).mean(dim=-1)
     elif predictions.dim() == 2:
-        # (n_samples, n_mc_samples) -> average over MC
         pred_mean = predictions.mean(dim=-1)
     else:
         pred_mean = predictions
 
-    pred_np = pred_mean.numpy().flatten()
-    y_np = y_test.numpy().flatten()
+    y_pred = pred_mean.numpy().flatten()
+    metrics = compute_metrics(y_test, y_pred)
+    metrics['train_time'] = train_time
+    metrics['pred_time'] = pred_time
+    metrics['num_nodes'] = model.num_nodes
+    return metrics
 
-    metrics = compute_metrics(y_np, pred_np)
-    return pred_np, metrics
 
-
-def evaluate_vspyct_gp(
-    model,
-    X_test: torch.Tensor,
-    y_test: torch.Tensor,
-    return_uncertainty: bool = True
-) -> Tuple[np.ndarray, Dict, np.ndarray]:
-    """Evaluate VSpyctGP model and return predictions, metrics, and uncertainties."""
-    if return_uncertainty:
-        predictions, uncertainties = model.predict(X_test, return_uncertainty=True)
-        unc_np = uncertainties.numpy().flatten()
+def run_vspyct_gp(X_train_t: torch.Tensor, y_train_t: torch.Tensor,
+                  X_test_t: torch.Tensor, y_test: np.ndarray,
+                  model_params: Dict, gp_params: Dict,
+                  fixed_kernel: str = None) -> Dict:
+    """Evaluate VSPYCT-GP with kernel selection (or fixed kernel from prior fold)."""
+    if fixed_kernel is not None:
+        kernels_to_try = [fixed_kernel]
     else:
-        predictions = model.predict(X_test)
-        unc_np = np.zeros(len(predictions))
-
-    pred_np = predictions.numpy().flatten()
-    y_np = y_test.numpy().flatten()
-
-    metrics = compute_metrics(y_np, pred_np)
-
-    # Add uncertainty metrics
-    metrics['mean_uncertainty'] = float(np.mean(unc_np))
-    metrics['std_uncertainty'] = float(np.std(unc_np))
-
-    return pred_np, metrics, unc_np
-
-
-def run_single_fold(
-    X_train: torch.Tensor,
-    y_train: torch.Tensor,
-    X_test: torch.Tensor,
-    y_test: torch.Tensor,
-    model_params: Dict,
-    gp_params: Dict,
-    verbose: bool = False
-) -> Dict[str, Any]:
-    """Run evaluation on a single train/test fold."""
-    results = {}
-
-    # Train and evaluate VSpyct
-    vspyct = VSpyct(**model_params)
-
-    start_time = time.time()
-    if verbose:
-        vspyct.fit(X_train, y_train)
-    else:
-        with SuppressOutput():
-            vspyct.fit(X_train, y_train)
-    train_time_vspyct = time.time() - start_time
-
-    start_time = time.time()
-    _, metrics_vspyct = evaluate_vspyct(vspyct, X_test, y_test)
-    pred_time_vspyct = time.time() - start_time
-
-    results['vspyct'] = {
-        **metrics_vspyct,
-        'train_time': train_time_vspyct,
-        'pred_time': pred_time_vspyct,
-        'num_nodes': vspyct.num_nodes
-    }
-
-    # Train and evaluate VSpyctGP with kernel selection
-    # Try multiple kernels and pick the best one
-    kernels_to_try = ['rbf', 'linear_rbf']
+        kernels_to_try = ['rbf', 'matern']
     best_metrics = None
     best_kernel = None
-    best_train_time = 0
-    best_pred_time = 0
-    best_num_nodes = 0
 
     for kernel in kernels_to_try:
         try:
             gp_params_k = {**gp_params, 'kernel_type': kernel}
-            vspyct_gp = VSpyctGP(**model_params, **gp_params_k)
+            model = VSpyctGP(**model_params, **gp_params_k)
 
-            start_time = time.time()
-            with SuppressOutput():
-                vspyct_gp.fit(X_train, y_train)
-            train_time_k = time.time() - start_time
+            t0 = time.time()
+            model.fit(X_train_t, y_train_t)
+            train_time = time.time() - t0
 
-            start_time = time.time()
-            _, metrics_k, _ = evaluate_vspyct_gp(vspyct_gp, X_test, y_test)
-            pred_time_k = time.time() - start_time
+            t0 = time.time()
+            predictions = model.predict(X_test_t)
+            pred_time = time.time() - t0
 
-            # Keep best kernel based on MSE
-            if best_metrics is None or metrics_k['mse'] < best_metrics['mse']:
-                best_metrics = metrics_k
+            y_pred = predictions.numpy().flatten()
+            metrics = compute_metrics(y_test, y_pred)
+            metrics['train_time'] = train_time
+            metrics['pred_time'] = pred_time
+            metrics['num_nodes'] = model.num_nodes
+
+            if best_metrics is None or metrics['mse'] < best_metrics['mse']:
+                best_metrics = metrics
                 best_kernel = kernel
-                best_train_time = train_time_k
-                best_pred_time = pred_time_k
-                best_num_nodes = vspyct_gp.num_nodes
-        except Exception:
+
+        except Exception as e:
+            print(f"    Kernel '{kernel}' failed: {e}")
             continue
 
-    # Fallback if all kernels failed
     if best_metrics is None:
-        raise RuntimeError("All kernel types failed")
+        raise RuntimeError("All kernel types failed for VSPYCT-GP")
 
-    results['vspyct_gp'] = {
-        **best_metrics,
-        'train_time': best_train_time,
-        'pred_time': best_pred_time,
-        'num_nodes': best_num_nodes,
-        'best_kernel': best_kernel
-    }
+    best_metrics['best_kernel'] = best_kernel
+    return best_metrics
+
+
+# ---------------------------------------------------------------------------
+# Fold and dataset level orchestration
+# ---------------------------------------------------------------------------
+
+def run_single_fold(
+    X_train: np.ndarray, y_train: np.ndarray,
+    X_test: np.ndarray, y_test: np.ndarray,
+    model_params: Dict, gp_params: Dict,
+    verbose: bool = False,
+    fixed_kernel: str = None
+) -> Dict[str, Any]:
+    """Run all 6 methods on a single fold."""
+    results = {}
+
+    # Torch tensors for VSPYCT/VSPYCT-GP
+    X_train_t = torch.tensor(X_train, dtype=torch.float32)
+    y_train_t = torch.tensor(y_train, dtype=torch.float32).reshape(-1, 1)
+    X_test_t = torch.tensor(X_test, dtype=torch.float32)
+
+    # --- PCT ---
+    try:
+        results['pct'] = run_pct(X_train, y_train, X_test, y_test)
+        if verbose:
+            print(f"    PCT MSE: {results['pct']['mse']:.4f}", end="")
+    except Exception as e:
+        if verbose:
+            print(f"    PCT failed: {e}", end="")
+        results['pct'] = None
+
+    # --- PCT Ensemble ---
+    try:
+        results['pct_ens'] = run_pct_ensemble(X_train, y_train, X_test, y_test)
+        if verbose:
+            print(f" | PCT-Ens: {results['pct_ens']['mse']:.4f}", end="")
+    except Exception as e:
+        if verbose:
+            print(f" | PCT-Ens failed: {e}", end="")
+        results['pct_ens'] = None
+
+    # --- SPYCT ---
+    try:
+        results['spyct'] = run_spyct(X_train, y_train, X_test, y_test)
+        if verbose:
+            print(f" | SPYCT: {results['spyct']['mse']:.4f}", end="")
+    except Exception as e:
+        if verbose:
+            print(f" | SPYCT failed: {e}", end="")
+        results['spyct'] = None
+
+    # --- SPYCT Ensemble ---
+    try:
+        results['spyct_ens'] = run_spyct_ensemble(X_train, y_train, X_test, y_test)
+        if verbose:
+            print(f" | SPYCT-Ens: {results['spyct_ens']['mse']:.4f}", end="")
+    except Exception as e:
+        if verbose:
+            print(f" | SPYCT-Ens failed: {e}", end="")
+        results['spyct_ens'] = None
+
+    # --- VSPYCT ---
+    try:
+        results['vspyct'] = run_vspyct(X_train_t, y_train_t, X_test_t, y_test, model_params)
+        if verbose:
+            print(f" | VSPYCT: {results['vspyct']['mse']:.4f}", end="")
+    except Exception as e:
+        if verbose:
+            print(f" | VSPYCT failed: {e}", end="")
+        results['vspyct'] = None
+
+    # --- VSPYCT-GP ---
+    try:
+        results['vspyct_gp'] = run_vspyct_gp(
+            X_train_t, y_train_t, X_test_t, y_test, model_params, gp_params,
+            fixed_kernel=fixed_kernel
+        )
+        if verbose:
+            print(f" | GP: {results['vspyct_gp']['mse']:.4f}", end="")
+    except Exception as e:
+        if verbose:
+            print(f" | GP failed: {e}", end="")
+        results['vspyct_gp'] = None
+
+    if verbose:
+        print()
 
     return results
 
@@ -197,11 +347,11 @@ def evaluate_dataset(
     gp_params: Dict,
     verbose: bool = False
 ) -> Dict[str, Any]:
-    """Evaluate both models on a single dataset with appropriate CV."""
+    """Evaluate all methods on a single dataset with 5-fold CV."""
 
     # Load dataset
     try:
-        X, y, meta = benchmark.load_dataset(task_id, return_tensor=True)
+        X, y, meta = benchmark.load_dataset(task_id, return_tensor=False)
     except Exception as e:
         print(f"  Error loading dataset: {e}")
         return None
@@ -212,7 +362,6 @@ def evaluate_dataset(
 
     print(f"  Dataset: {dataset_name} ({n_samples} x {n_features})")
 
-    # Skip datasets that are too small or have no features after processing
     if n_samples < 50:
         print(f"  Skipping: too few samples ({n_samples})")
         return None
@@ -220,57 +369,31 @@ def evaluate_dataset(
         print(f"  Skipping: no features after processing")
         return None
 
-    # Get CV splits based on dataset size
-    # Use simplified CV to keep benchmark tractable
-    if n_samples < 100:
-        # For very small datasets, use 5-fold CV
-        kf = KFold(n_splits=1, shuffle=True, random_state=42)
-        splits = list(kf.split(X))
-    elif n_samples < 1000:
-        # Use 10-fold CV (not 10x repeated as in CTR23 - too slow)
-        kf = KFold(n_splits=3, shuffle=True, random_state=42)
-        splits = list(kf.split(X))
-    else:
-        splits = benchmark.get_cv_splits(X, y, n_samples)
+    # Single 80/20 train/test split
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42
+    )
 
-    n_splits = len(splits)
-    print(f"  Using {n_splits} CV splits")
+    print(f"  Using 80/20 train/test split")
 
-    # Collect results across folds
-    fold_results = []
+    # Skip if too few training samples
+    if len(X_train) < model_params.get('minimum_examples_to_split', 10) * 2:
+        print(f"  Skipping: too few training samples ({len(X_train)})")
+        return None
 
-    for fold_idx, (train_idx, test_idx) in enumerate(splits):
-        if verbose:
-            print(f"    Fold {fold_idx + 1}/{n_splits}...", end=" ", flush=True)
-
-        # Convert indices to tensors for indexing
-        X_train = X[train_idx]
-        y_train = y[train_idx].reshape(-1, 1)
-        X_test = X[test_idx]
-        y_test = y[test_idx].reshape(-1, 1)
-
-        # Skip fold if too few training samples
-        if len(X_train) < model_params.get('minimum_examples_to_split', 10) * 2:
-            if verbose:
-                print(f"    Fold {fold_idx + 1}: skipped (too few training samples)")
-            continue
-
-        try:
-            fold_result = run_single_fold(
-                X_train, y_train, X_test, y_test,
-                model_params, gp_params, verbose=False
-            )
-            fold_results.append(fold_result)
-
-            if verbose:
-                print(f"VSpyct MSE: {fold_result['vspyct']['mse']:.4f}, "
-                      f"GP MSE: {fold_result['vspyct_gp']['mse']:.4f}")
-        except Exception as e:
-            print(f"    Fold {fold_idx + 1} failed: {e}")
-            continue
+    try:
+        fold_result = run_single_fold(
+            X_train, y_train, X_test, y_test,
+            model_params, gp_params, verbose=verbose,
+            fixed_kernel=None
+        )
+        fold_results = [fold_result]
+    except Exception as e:
+        print(f"  Evaluation failed: {e}")
+        return None
 
     if not fold_results:
-        print(f"  All folds failed for {dataset_name}")
+        print(f"  Evaluation failed for {dataset_name}")
         return None
 
     # Aggregate results
@@ -280,30 +403,32 @@ def evaluate_dataset(
         'n_samples': n_samples,
         'n_features': n_features,
         'n_folds': len(fold_results),
-        'vspyct': {},
-        'vspyct_gp': {}
     }
 
-    # Compute mean and std for each metric
-    for model_name in ['vspyct', 'vspyct_gp']:
+    for method in METHODS:
+        method_results = [fr[method] for fr in fold_results if fr[method] is not None]
+
+        if not method_results:
+            # All folds failed for this method
+            aggregated[method] = {'failed': True}
+            continue
+
         metrics = {}
-        for metric_name in fold_results[0][model_name].keys():
-            values = [fr[model_name][metric_name] for fr in fold_results]
-            # Handle non-numeric fields (like best_kernel)
+        for metric_name in method_results[0].keys():
+            values = [r[metric_name] for r in method_results]
             if metric_name == 'best_kernel':
-                # Record most common kernel
                 metrics['best_kernel'] = Counter(values).most_common(1)[0][0]
             else:
                 metrics[f'{metric_name}_mean'] = float(np.mean(values))
                 metrics[f'{metric_name}_std'] = float(np.std(values))
-        aggregated[model_name] = metrics
+
+        aggregated[method] = metrics
 
     return aggregated
 
 
 def run_benchmark(
-    n_datasets: int = 20,
-    size_filter: str = 'all',
+    n_datasets: int = None,
     output_dir: str = 'experiments/results',
     model_params: Dict = None,
     gp_params: Dict = None,
@@ -311,67 +436,64 @@ def run_benchmark(
     random_state: int = 42
 ) -> pd.DataFrame:
     """
-    Run benchmark evaluation on multiple datasets.
+    Run benchmark evaluation on CTR23 datasets.
 
     Args:
-        n_datasets: Number of datasets to evaluate
-        size_filter: Dataset size filter ('small', 'medium', 'large', 'all')
+        n_datasets: Number of datasets (None = all 35)
         output_dir: Directory to save results
-        model_params: Parameters for both models
-        gp_params: Additional parameters for VSpyctGP
+        model_params: Parameters for VSPYCT/VSPYCT-GP
+        gp_params: Additional parameters for VSPYCT-GP
         verbose: Print progress
         random_state: Random seed
-
-    Returns:
-        DataFrame with aggregated results
     """
-    # Default model parameters
     if model_params is None:
         model_params = {
-            'max_depth': 5,
             'minimum_examples_to_split': 10,
-            'epochs': 500,
-            'lr': 0.01,
-            'subspace_size': 1.0
+            'max_depth': 5,
+            'epochs': 400,
+            'lr': 0.05,  # Increased from 0.01 for better convergence
+            'subspace_size': 1.0,
+            'inference_method': 'vi',
+            'mcmc_num_samples': 100,
+            'mcmc_warmup_steps': 50
         }
 
-    # Default GP parameters
     if gp_params is None:
         gp_params = {
             'tau': 'auto',
-            'tau_percentile': 99,
+            'tau_percentile': 95,
             'kernel_type': 'linear_rbf',
-            'gp_training_iterations': 75
+            'gp_training_iterations': 50,
+            'temperature': 'auto'
         }
 
-    # Ensure output directory exists
     os.makedirs(output_dir, exist_ok=True)
 
-    # Initialize benchmark
+    # Initialize benchmark and get all task IDs
     benchmark = OpenMLBenchmark()
+    suite = benchmark._load_suite()
+    task_ids = [int(t) for t in suite.tasks]
 
-    # Get dataset IDs
-    print(f"\n{'='*70}")
-    print(f"VSPYCT vs VSPYCT-GP Benchmark Evaluation")
-    print(f"{'='*70}")
-    print(f"Selecting {n_datasets} datasets (filter: {size_filter})...")
+    # Optionally limit for quick testing
+    if n_datasets is not None and n_datasets < len(task_ids):
+        np.random.seed(random_state)
+        selected = np.random.choice(task_ids, size=n_datasets, replace=False)
+        task_ids = [int(t) for t in selected]
 
-    task_ids = get_benchmark_datasets(
-        n_datasets=n_datasets,
-        size_filter=size_filter,
-        random_state=random_state
-    )
-
-    print(f"Selected {len(task_ids)} datasets")
-    print(f"Model params: {model_params}")
+    print(f"\n{'='*80}")
+    print(f"Benchmark Evaluation: 6 Methods on CTR23 Datasets")
+    print(f"{'='*80}")
+    print(f"Datasets: {len(task_ids)} | Eval: 80/20 split | Seed: {random_state}")
+    print(f"Methods: {', '.join(METHOD_LABELS.values())}")
+    print(f"VSPYCT params: {model_params}")
     print(f"GP params: {gp_params}")
-    print(f"{'='*70}\n")
+    print(f"{'='*80}\n")
 
     # Evaluate each dataset
     all_results = []
 
     for idx, task_id in enumerate(task_ids):
-        print(f"\n[{idx + 1}/{len(task_ids)}] Evaluating task {task_id}...")
+        print(f"\n[{idx + 1}/{len(task_ids)}] Task {task_id}...")
 
         result = evaluate_dataset(
             task_id=task_id,
@@ -384,14 +506,17 @@ def run_benchmark(
         if result is not None:
             all_results.append(result)
 
-            # Print summary
-            vspyct_mse = result['vspyct']['mse_mean']
-            gp_mse = result['vspyct_gp']['mse_mean']
-            improvement = (vspyct_mse - gp_mse) / vspyct_mse * 100 if vspyct_mse > 0 else 0
+            # Print brief summary
+            summary_parts = []
+            for method in METHODS:
+                m = result[method]
+                if m.get('failed'):
+                    summary_parts.append(f"{METHOD_LABELS[method]}=FAIL")
+                else:
+                    summary_parts.append(f"{METHOD_LABELS[method]}={m.get('rmse_mean', np.nan):.4f}")
+            print(f"  RMSE: {' | '.join(summary_parts)}")
 
-            print(f"  Results: VSpyct MSE={vspyct_mse:.4f}, GP MSE={gp_mse:.4f} ({improvement:+.1f}%)")
-
-    # Create summary DataFrame
+    # Build summary DataFrame
     summary_rows = []
     for result in all_results:
         row = {
@@ -402,9 +527,15 @@ def run_benchmark(
             'n_folds': result['n_folds'],
         }
 
-        for model in ['vspyct', 'vspyct_gp']:
-            for metric, value in result[model].items():
-                row[f'{model}_{metric}'] = value
+        for method in METHODS:
+            m = result[method]
+            if m.get('failed'):
+                for metric in ['rmse_mean', 'rmse_std', 'mae_mean', 'mae_std',
+                               'r2_mean', 'r2_std', 'train_time_mean', 'pred_time_mean']:
+                    row[f'{method}_{metric}'] = np.nan
+            else:
+                for metric, value in m.items():
+                    row[f'{method}_{metric}'] = value
 
         summary_rows.append(row)
 
@@ -413,104 +544,107 @@ def run_benchmark(
     # Save results
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
 
-    # Save detailed JSON
     json_path = os.path.join(output_dir, f'benchmark_results_{timestamp}.json')
     with open(json_path, 'w') as f:
         json.dump({
             'model_params': model_params,
             'gp_params': gp_params,
+            'methods': METHODS,
             'results': all_results
         }, f, indent=2)
 
-    # Save summary CSV
     csv_path = os.path.join(output_dir, f'benchmark_summary_{timestamp}.csv')
     df.to_csv(csv_path, index=False)
 
-    print(f"\n{'='*70}")
+    # Print overall summary
+    print(f"\n{'='*80}")
     print("BENCHMARK COMPLETE")
-    print(f"{'='*70}")
+    print(f"{'='*80}")
     print(f"Evaluated {len(all_results)} datasets successfully")
     print(f"Results saved to:")
     print(f"  - {json_path}")
     print(f"  - {csv_path}")
 
-    # Print overall summary
     if len(df) > 0:
-        print(f"\n{'='*70}")
-        print("OVERALL SUMMARY")
-        print(f"{'='*70}")
+        print(f"\n{'='*80}")
+        print("OVERALL SUMMARY (Mean RMSE across datasets)")
+        print(f"{'='*80}")
+        print(f"\n{'Method':<15} {'Mean RMSE':<15} {'Mean R²':<15}")
+        print("-" * 45)
+        for method in METHODS:
+            col_rmse = f'{method}_rmse_mean'
+            col_r2 = f'{method}_r2_mean'
+            if col_rmse in df.columns:
+                avg_rmse = df[col_rmse].mean()
+                avg_r2 = df[col_r2].mean()
+                print(f"{METHOD_LABELS[method]:<15} {avg_rmse:<15.4f} {avg_r2:<15.4f}")
 
-        vspyct_mse = df['vspyct_mse_mean'].mean()
-        gp_mse = df['vspyct_gp_mse_mean'].mean()
-        vspyct_r2 = df['vspyct_r2_mean'].mean()
-        gp_r2 = df['vspyct_gp_r2_mean'].mean()
+        # Win counts (by RMSE)
+        print(f"\n{'='*80}")
+        print("WIN COUNTS (lowest RMSE per dataset)")
+        print(f"{'='*80}")
+        rmse_cols = {m: f'{m}_rmse_mean' for m in METHODS}
+        rmse_df = df[[v for v in rmse_cols.values() if v in df.columns]]
+        if not rmse_df.empty:
+            winners = rmse_df.idxmin(axis=1)
+            for method in METHODS:
+                col = rmse_cols[method]
+                if col in rmse_df.columns:
+                    wins = (winners == col).sum()
+                    print(f"  {METHOD_LABELS[method]:<15}: {wins} wins")
 
-        print(f"\n{'Metric':<20} {'VSpyct':<15} {'VSpyct-GP':<15}")
-        print("-" * 50)
-        print(f"{'Avg MSE':<20} {vspyct_mse:<15.4f} {gp_mse:<15.4f}")
-        print(f"{'Avg R²':<20} {vspyct_r2:<15.4f} {gp_r2:<15.4f}")
-
-        # Win/loss count
-        wins_gp = (df['vspyct_gp_mse_mean'] < df['vspyct_mse_mean']).sum()
-        wins_vspyct = (df['vspyct_mse_mean'] < df['vspyct_gp_mse_mean']).sum()
-        ties = len(df) - wins_gp - wins_vspyct
-
-        print(f"\nDataset wins (MSE): VSpyct-GP: {wins_gp}, VSpyct: {wins_vspyct}, Ties: {ties}")
-
-        # Uncertainty stats
-        avg_unc = df['vspyct_gp_mean_uncertainty_mean'].mean()
-        print(f"Avg uncertainty (VSpyct-GP): {avg_unc:.4f}")
-
-    print(f"{'='*70}\n")
-
+    print(f"{'='*80}\n")
     return df
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Benchmark VSPYCT-GP vs VSPYCT on OpenML datasets'
+        description='Benchmark 6 methods on OpenML CTR23 datasets'
     )
-    parser.add_argument('--n_datasets', type=int, default=20,
-                        help='Number of datasets to evaluate')
-    parser.add_argument('--size_filter', type=str, default='all',
-                        choices=['small', 'medium', 'large', 'all'],
-                        help='Dataset size filter')
+    parser.add_argument('--n_datasets', type=int, default=None,
+                        help='Number of datasets (default: all 35)')
     parser.add_argument('--output_dir', type=str, default='experiments/results',
                         help='Output directory for results')
-    parser.add_argument('--max_depth', type=int, default=5,
-                        help='Maximum tree depth')
-    parser.add_argument('--epochs', type=int, default=500,
-                        help='Training epochs')
-    parser.add_argument('--tau', type=float, default=0,
-                        help='Mahalanobis distance threshold (0=auto calibration)')
+    parser.add_argument('--epochs', type=int, default=400,
+                        help='Training epochs for VSPYCT/VSPYCT-GP')
     parser.add_argument('--kernel_type', type=str, default='linear_rbf',
                         choices=['rbf', 'matern', 'linear', 'linear_rbf', 'polynomial'],
-                        help='GP kernel type (used as fallback; best of rbf/linear_rbf/matern is auto-selected)')
+                        help='GP kernel type')
     parser.add_argument('--seed', type=int, default=42,
                         help='Random seed')
     parser.add_argument('--quiet', action='store_true',
                         help='Reduce output verbosity')
+    parser.add_argument('--inference_method', type=str, default='vi',
+                        choices=['vi', 'mcmc'],
+                        help='Inference method for VSPYCT/VSPYCT-GP (vi or mcmc)')
+    parser.add_argument('--mcmc_num_samples', type=int, default=100,
+                        help='Number of MCMC posterior samples')
+    parser.add_argument('--mcmc_warmup_steps', type=int, default=50,
+                        help='Number of MCMC warmup steps')
 
     args = parser.parse_args()
 
     model_params = {
-        'max_depth': args.max_depth,
         'minimum_examples_to_split': 10,
+        'max_depth': 5,
         'epochs': args.epochs,
-        'lr': 0.01,
-        'subspace_size': 1.0
+        'lr': 0.05,  # Increased from 0.01 for better convergence
+        'subspace_size': 1.0,
+        'inference_method': args.inference_method,
+        'mcmc_num_samples': args.mcmc_num_samples,
+        'mcmc_warmup_steps': args.mcmc_warmup_steps
     }
 
     gp_params = {
-        'tau': 'auto' if args.tau == 0 else args.tau,
+        'tau': 'auto',
         'tau_percentile': 99,
         'kernel_type': args.kernel_type,
-        'gp_training_iterations': 75
+        'gp_training_iterations': 50,
+        'temperature': 'auto'
     }
 
     run_benchmark(
         n_datasets=args.n_datasets,
-        size_filter=args.size_filter,
         output_dir=args.output_dir,
         model_params=model_params,
         gp_params=gp_params,

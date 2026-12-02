@@ -15,7 +15,7 @@ from pyro.contrib.autoguide import AutoDiagonalNormal
 import pyro.poutine as poutine
 from torch.distributions import constraints
 from pyro.nn import PyroModule, PyroParam, PyroSample
-from pyro.infer import SVI, Trace_ELBO
+from pyro.infer import SVI, Trace_ELBO, MCMC, NUTS
 from pyro.infer.autoguide import AutoNormal
 from pyro.optim import Adam
 from pyro.infer.autoguide.guides import AutoDiagonalNormal
@@ -111,19 +111,21 @@ class MC_Dropout_Linear(nn.Module):
             return outputs
 
 class Impurity(PyroModule):
-    def __init__(self, input_dim, output_dim, device='cpu'):
+    def __init__(self, input_dim, output_dim, device='cpu', weight_prior_scale=1.0):
         super(Impurity, self).__init__()
         self.device = device
         self.input_dim = input_dim
         self.output_dim = output_dim
         self.linear = PyroModule[nn.Linear](self.input_dim, self.output_dim)
 
-        self.linear.weight = PyroSample(dist.Normal(0, 1).expand([self.output_dim, self.input_dim]).to_event(2))
-        self.linear.bias = PyroSample(dist.Normal(0, 1).expand([self.output_dim]).to_event(1))
+        # Data-adaptive priors: scale inversely with input variance
+        self.linear.weight = PyroSample(
+            dist.Normal(0, weight_prior_scale).expand([self.output_dim, self.input_dim]).to_event(2)
+        )
+        self.linear.bias = PyroSample(dist.Normal(0, 1.0).expand([self.output_dim]).to_event(1))
 
     def forward(self, descriptive_data, clustering_data):
-        # sigma = pyro.sample("sigma", dist.Normal(0., 1.))
-        right_selection = self.linear(descriptive_data).reshape(-1).sigmoid()   
+        right_selection = self.linear(descriptive_data).reshape(-1).sigmoid()
         left_selection = torch.tensor(1., device=self.device) - right_selection
 
         right_weight_sum = torch.sum(right_selection)
@@ -131,16 +133,15 @@ class Impurity(PyroModule):
 
         var_left = weighted_variance(clustering_data, left_selection, left_weight_sum)
         var_right = weighted_variance(clustering_data, right_selection, right_weight_sum)
-        
-        impurity = (left_weight_sum * var_left + right_weight_sum * var_right)#+ torch.norm(self.linear.weight, p=0.5)
 
-        
-        try:
-            with pyro.plate("data", descriptive_data.shape[0]):
-                obs = pyro.sample("obs", dist.Normal(impurity, 1.0), obs=impurity/3)#torch.tensor(0.))
-        except: print('NAN!')   
-        
-        
+        # Add L2 regularization on weights
+        l2_reg = 0.01 * torch.sum(self.linear.weight ** 2)
+        impurity = (left_weight_sum * var_left + right_weight_sum * var_right) + l2_reg
+
+        # Use pyro.factor to directly minimize impurity (negative because we minimize)
+        # This makes the objective directly comparable to SPYCT, but with prior regularization via KL
+        pyro.factor("impurity_loss", -impurity)
+
         return impurity
     
 
@@ -217,22 +218,27 @@ def learn_split_vb(rows, descriptive_data, clustering_data, device, epochs, bs, 
                                             p=[1-subspace_size, subspace_size])
     descriptive_subset = descriptive_data[:, selected_attributes]
 
+    # Compute data-adaptive prior scale (inverse of input std)
+    input_scale = descriptive_subset.std(dim=0).mean().item()
+    weight_prior_scale = 1.0 / (input_scale + 1e-6)
+    weight_prior_scale = float(np.clip(weight_prior_scale, 0.1, 10.0))
+
     pyro.clear_param_store()
-    model = Impurity(input_dim=descriptive_subset.size(1), output_dim=1).to(device)
+    model = Impurity(input_dim=descriptive_subset.size(1), output_dim=1,
+                     weight_prior_scale=weight_prior_scale).to(device)
     guide = AutoDiagonalNormal(model)
-    # adam_params = {"lr": lr }#, "betas": (0.90, 0.999)}
     optimizer = torch.optim.Adam
-    scheduler = pyro.optim.LinearLR({'optimizer': optimizer, 'optim_args': {'lr': lr}})
+    # Slower LR decay for better convergence
+    scheduler = pyro.optim.ExponentialLR({'optimizer': optimizer, 'optim_args': {'lr': lr}, 'gamma': 0.998})
 
-    # Use relative delta (0.1% improvement) with increased patience for multi-target problems
-    # Require at least 100 epochs before early stopping can kick in
-    early_stopping = EarlyStopping(patience=patience, min_delta=0.0, relative_delta=0.001, min_epochs=100)
+    # Tighter early stopping: require 0.05% improvement, train at least 100 epochs
+    early_stopping = EarlyStopping(patience=patience, min_delta=0.0, relative_delta=0.0005, min_epochs=100)
 
-    # Setup SVI
+    # Setup SVI with more particles for stable gradients
     svi = infer.SVI(model,
                     guide,
                     scheduler,
-                    loss=infer.TraceMeanField_ELBO(num_particles=5))
+                    loss=infer.TraceMeanField_ELBO(num_particles=10))
     losses = []
     # _steps = 0
     if bs is None: bs = rows.size(0)
@@ -253,4 +259,32 @@ def learn_split_vb(rows, descriptive_data, clustering_data, device, epochs, bs, 
         scheduler.step()
         # print("[iteration %04d] loss: %.4f" % (epoch+1, train_loss))
     print(model)
-    return (model, guide, losses)
+    return (model, guide, losses, selected_attributes)
+
+
+def learn_split_mcmc(rows, descriptive_data, clustering_data, device, subspace_size,
+                     num_samples=100, warmup_steps=50, enable_validation=False):
+    pyro.enable_validation(enable_validation)
+    selected_attributes = np.random.choice(a=[False, True],
+                                            size=descriptive_data.size(1),
+                                            p=[1-subspace_size, subspace_size])
+    descriptive_subset = descriptive_data[:, selected_attributes]
+
+    # Compute data-adaptive prior scale (inverse of input std)
+    input_scale = descriptive_subset.std(dim=0).mean().item()
+    weight_prior_scale = 1.0 / (input_scale + 1e-6)
+    weight_prior_scale = float(np.clip(weight_prior_scale, 0.1, 10.0))
+
+    pyro.clear_param_store()
+    model = Impurity(input_dim=descriptive_subset.size(1), output_dim=1,
+                     weight_prior_scale=weight_prior_scale).to(device)
+
+    nuts_kernel = NUTS(model, jit_compile=False)
+    mcmc = MCMC(nuts_kernel, num_samples=num_samples, warmup_steps=warmup_steps,
+                disable_progbar=False)
+    mcmc.run(descriptive_subset, clustering_data)
+
+    posterior_samples = mcmc.get_samples()
+
+    print(model)
+    return (model, posterior_samples, selected_attributes)

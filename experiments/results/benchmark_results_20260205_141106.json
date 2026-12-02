@@ -1,0 +1,24 @@
+{
+  "model_params": {
+    "max_depth": 5,
+    "minimum_examples_to_split": 10,
+    "epochs": 500,
+    "lr": 0.01,
+    "subspace_size": 1.0
+  },
+  "gp_params": {
+    "tau": "auto",
+    "tau_percentile": 99,
+    "kernel_type": "linear_rbf",
+    "gp_training_iterations": 75
+  },
+  "methods": [
+    "pct",
+    "pct_ens",
+    "spyct",
+    "spyct_ens",
+    "vspyct",
+    "vspyct_gp"
+  ],
+  "results": []
+}
